@@ -1,0 +1,48 @@
+# GitLab CI files
+.gitlab-ci.yml
+
+# Terraform
+*.tfstate
+*.tfstate.lock
+.terraform/
+.terraform.lock.hcl
+
+# Credentials
+*.tfvars
+!*.tfvars.example
+*.pem
+*.key
+credentials
+
+# Logs
+*.log
+logs/
+
+# IDE
+.vscode/
+.idea/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Node
+node_modules/
+.npm-cache/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pip-cache/
+
+# Go
+.go/
+.go-cache/
+bin/
+
+# Reports
+reports/
+coverage/
+htmlcov/

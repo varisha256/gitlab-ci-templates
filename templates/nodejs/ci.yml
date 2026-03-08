@@ -1,0 +1,157 @@
+# GitLab CI Template: Node.js CI/CD
+# Complete pipeline for Node.js applications
+
+variables:
+  NODE_VERSION: "20"
+  NPM_CONFIG_CACHE: "${CI_PROJECT_DIR}/.npm-cache"
+  CYPRESS_CACHE_FOLDER: "${CI_PROJECT_DIR}/.cypress-cache"
+
+.cache-node:
+  cache:
+    key: "${CI_COMMIT_REF_SLUG}-node-${NODE_VERSION}"
+    paths:
+      - node_modules/
+      - .npm-cache/
+
+.node_base:
+  image: node:${NODE_VERSION}-alpine
+  before_script:
+    - npm config set cache ${NPM_CONFIG_CACHE}
+    - npm ci --prefer-offline
+
+node:lint:
+  extends: .node_base
+  extends: .cache-node
+  stage: test
+  script:
+    - npm run lint
+    - npm run format:check
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  allow_failure: true
+
+node:security:
+  extends: .node_base
+  extends: .cache-node
+  stage: test
+  script:
+    - npm audit --audit-level=high
+    - npx npm-audit-ci-wrapper --threshold high
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  allow_failure: true
+
+node:test:
+  extends: .node_base
+  extends: .cache-node
+  stage: test
+  variables:
+    CI: "true"
+    JEST_JUNIT_OUTPUT_DIR: "${CI_PROJECT_DIR}/reports"
+  script:
+    - npm run test:coverage -- --coverageReporters=cobertura --coverageReporters=html
+  artifacts:
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage/cobertura-coverage.xml
+    paths:
+      - reports/
+      - coverage/
+    expire_in: 7 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+node:test-with-e2e:
+  extends: .node_base
+  extends: .cache-node
+  stage: test
+  image: cypress/browsers:node${NODE_VERSION}-chrome-latest
+  variables:
+    CYPRESS_CACHE_FOLDER: "${CYPRESS_CACHE_FOLDER}"
+  before_script:
+    - npm ci --prefer-offline
+    - npm install cypress --save-dev
+  script:
+    - npm run test:unit
+    - npm run test:e2e -- --browser chrome
+  artifacts:
+    when: always
+    paths:
+      - cypress/videos/**/*.mp4
+      - cypress/screenshots/**/*.png
+    expire_in: 7 days
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"
+
+node:build:
+  extends: .node_base
+  extends: .cache-node
+  stage: build
+  script:
+    - npm run build
+  artifacts:
+    paths:
+      - dist/
+      - build/
+    expire_in: 30 days
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+node:docker-build:
+  stage: build
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  before_script:
+    - docker login -u "${CI_REGISTRY_USER}" -p "${CI_REGISTRY_PASSWORD}" "${CI_REGISTRY}"
+  script:
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        TAGS="-t ${CI_REGISTRY}/${CI_PROJECT_PATH_SLUG}:${CI_COMMIT_TAG} -t ${CI_REGISTRY}/${CI_PROJECT_PATH_SLUG}:latest"
+      else
+        TAGS="-t ${CI_REGISTRY}/${CI_PROJECT_PATH_SLUG}:${CI_COMMIT_SHORT_SHA}"
+      fi
+    - docker build -f Dockerfile ${TAGS} .
+    - docker push --all-tags "${CI_REGISTRY}/${CI_PROJECT_PATH_SLUG}"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+node:deploy-npm:
+  extends: .node_base
+  stage: deploy
+  variables:
+    NPM_TOKEN: "${NPM_TOKEN}"
+  before_script:
+    - echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > ~/.npmrc
+  script:
+    - npm publish --access public
+  rules:
+    - if: $CI_COMMIT_TAG
+  needs:
+    - job: node:build
+
+node:deploy-k8s:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  before_script:
+    - mkdir -p ~/.kube
+    - echo "${KUBE_CONFIG}" | base64 -d > ~/.kube/config
+    - chmod 600 ~/.kube/config
+  script:
+    - kubectl set image deployment/${CI_PROJECT_PATH_SLUG}
+      ${CI_PROJECT_PATH_SLUG}=${CI_REGISTRY}/${CI_PROJECT_PATH_SLUG}:${CI_COMMIT_TAG}
+      --record
+    - kubectl rollout status deployment/${CI_PROJECT_PATH_SLUG}
+  environment:
+    name: production
+    url: https://${CI_PROJECT_PATH_SLUG}.example.com
+  rules:
+    - if: $CI_COMMIT_TAG
+  needs:
+    - job: node:docker-build

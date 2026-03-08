@@ -1,0 +1,120 @@
+# GitLab CI Template: Kubernetes Deployment with Helm
+# Usage: Include in .gitlab-ci.yml
+
+variables:
+  KUBE_CONTEXT: "${KUBE_CONTEXT_PROD}"
+  HELM_RELEASE_NAME: "${CI_PROJECT_PATH_SLUG}"
+  HELM_NAMESPACE: "default"
+  HELM_VALUES_FILE: "helm/values.yaml"
+  HELM_CHART_PATH: "helm/chart"
+
+.k8s_base:
+  image: bitnami/kubectl:latest
+  stage: deploy
+
+k8s:deploy:
+  extends: .k8s_base
+  variables:
+    KUBE_CONFIG: "${KUBE_CONFIG_PROD}"
+  before_script:
+    - mkdir -p ~/.kube
+    - echo "${KUBE_CONFIG}" | base64 -d > ~/.kube/config
+    - chmod 600 ~/.kube/config
+    - kubectl config use-context "${KUBE_CONTEXT}"
+  script:
+    - kubectl apply -f k8s/
+    - kubectl rollout status deployment/${CI_PROJECT_PATH_SLUG} --timeout=300s
+  environment:
+    name: production
+    url: https://${CI_PROJECT_PATH_SLUG}.example.com
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+k8s:deploy-staging:
+  extends: .k8s_base
+  variables:
+    KUBE_CONTEXT: "${KUBE_CONTEXT_STAGING}"
+    KUBE_CONFIG: "${KUBE_CONFIG_STAGING}"
+    HELM_NAMESPACE: "staging"
+  before_script:
+    - mkdir -p ~/.kube
+    - echo "${KUBE_CONFIG}" | base64 -d > ~/.kube/config
+    - chmod 600 ~/.kube/config
+    - kubectl config use-context "${KUBE_CONTEXT}"
+  script:
+    - kubectl apply -f k8s/ -n ${HELM_NAMESPACE}
+    - kubectl rollout status deployment/${CI_PROJECT_PATH_SLUG} -n ${HELM_NAMESPACE} --timeout=300s
+  environment:
+    name: staging
+    url: https://staging.${CI_PROJECT_PATH_SLUG}.example.com
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"
+  when: manual
+
+k8s:helm-deploy:
+  image: alpine/helm:latest
+  stage: deploy
+  before_script:
+    - mkdir -p ~/.kube
+    - echo "${KUBE_CONFIG}" | base64 -d > ~/.kube/config
+    - chmod 600 ~/.kube/config
+    - helm repo add bitnami https://charts.bitnami.com/bitnami
+    - helm repo update
+  script:
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        IMAGE_TAG="${CI_COMMIT_TAG}"
+      else
+        IMAGE_TAG="${CI_COMMIT_SHORT_SHA}"
+      fi
+    - helm upgrade --install
+      "${HELM_RELEASE_NAME}"
+      "${HELM_CHART_PATH}"
+      --namespace "${HELM_NAMESPACE}"
+      --create-namespace
+      --set image.tag="${IMAGE_TAG}"
+      --set image.repository="${CI_REGISTRY}/${DOCKER_IMAGE_NAME}"
+      --values "${HELM_VALUES_FILE}"
+      --wait
+      --timeout 5m
+  environment:
+    name: production
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+k8s:helm-deploy-canary:
+  extends: .k8s:helm-deploy
+  variables:
+    HELM_RELEASE_NAME: "${CI_PROJECT_PATH_SLUG}-canary"
+    HELM_NAMESPACE: "canary"
+  script:
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        IMAGE_TAG="${CI_COMMIT_TAG}"
+      else
+        IMAGE_TAG="${CI_COMMIT_SHORT_SHA}"
+      fi
+    - helm upgrade --install
+      "${HELM_RELEASE_NAME}"
+      "${HELM_CHART_PATH}"
+      --namespace "${HELM_NAMESPACE}"
+      --create-namespace
+      --set image.tag="${IMAGE_TAG}"
+      --set image.repository="${CI_REGISTRY}/${DOCKER_IMAGE_NAME}"
+      --set replicaCount=1
+      --values "${HELM_VALUES_FILE}"
+      --wait
+      --timeout 5m
+  rules:
+    - if: $CI_COMMIT_TAG
+  when: manual
+
+k8s:rollback:
+  extends: .k8s_base
+  script:
+    - kubectl rollout undo deployment/${CI_PROJECT_PATH_SLUG}
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  when: manual
